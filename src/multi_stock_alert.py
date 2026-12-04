@@ -13,7 +13,8 @@ Files under /opt/stock_alert:
   - state.json            (runtime state)
   - history.json          (recent alerts log; auto-disabled on CI)
 """
-import copy, os, sys, csv, json, smtplib, ssl, datetime, traceback
+import copy, os, re, sys, csv, json, math, smtplib, ssl, datetime, traceback
+from html import escape as _esc
 from pathlib import Path
 from email.mime.text import MIMEText
 
@@ -150,8 +151,52 @@ def load_config(path: Path)->dict:
 def parse_float_or_none(s:str):
     s=s.strip()
     if not s: return None
-    try: return float(s)
+    try: v=float(s)
     except: return None
+    # nan/inf 는 임계값으로 쓸 수 없다 (비교가 항상 거짓/참이 되어 알림이 오동작)
+    return v if math.isfinite(v) else None
+
+def split_stock_line(line: str):
+    """stock.txt 한 줄을 6개 필드(loc,name,ticker,down,up,desc)로 나눈다.
+    설명(6번째 필드)에 쉼표가 들어 있어도 잘리지 않도록 나머지를 모두 설명으로 합친다."""
+    parts=[p.strip() for p in line.split(",")]
+    while len(parts)<6: parts.append("")
+    return parts[:5]+[", ".join(parts[5:]).strip()]
+
+_NUM_RE = re.compile(r"^\d+(\.\d+)?$")
+
+def validate_stocks(path: Path):
+    """stock.txt 형식 검사. 반환: [(줄번호, "error"|"warn", 메시지), ...]
+    (대시보드 에디터의 docs/assets/stocktxt.js validate() 와 같은 규칙)"""
+    problems=[]; seen={}
+    for no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line=raw.strip()
+        if not line or line.startswith("#"): continue
+        n_fields=len(line.split(","))
+        if n_fields<5:
+            problems.append((no,"error",f"필드가 {n_fields}개뿐입니다 (도메인, 종목명, 티커, 하락, 상승, 설명)")); continue
+        loc,name,ticker,down_s,up_s,_desc=split_stock_line(line)
+        if not ticker: problems.append((no,"error","티커가 비어 있습니다"))
+        if not name: problems.append((no,"error","종목명이 비어 있습니다"))
+        if not loc: problems.append((no,"warn","도메인이 비어 있습니다"))
+        vals={}
+        for label,v in (("하락(매수)",down_s),("상승(매도)",up_s)):
+            if not v: vals[label]=None; continue
+            if not _NUM_RE.match(v):
+                problems.append((no,"error",f"{label} 값 '{v}' 이(가) 숫자가 아닙니다 (천단위 쉼표·통화기호 금지)")); vals[label]=None; continue
+            vals[label]=float(v)
+            if vals[label]<=0: problems.append((no,"error",f"{label} 값은 0보다 커야 합니다"))
+        dn,up=vals["하락(매수)"],vals["상승(매도)"]
+        if not down_s and not up_s:
+            problems.append((no,"warn","하락/상승 값이 모두 비어 있어 감시 대상에서 제외됩니다"))
+        if dn is not None and up is not None and dn>=up:
+            problems.append((no,"error",f"하락(매수) {down_s} 이(가) 상승(매도) {up_s} 보다 작아야 합니다"))
+        if n_fields>6:
+            problems.append((no,"warn","쉼표가 6개 필드보다 많습니다 — 설명의 쉼표는 괜찮지만 숫자의 천단위 쉼표인지 확인하세요"))
+        if ticker:
+            if ticker in seen: problems.append((no,"error",f"티커 {ticker} 중복 ({seen[ticker]}번째 줄)"))
+            else: seen[ticker]=no
+    return problems
 
 def load_stocks(path:Path):
     items=[]
@@ -159,11 +204,9 @@ def load_stocks(path:Path):
         for raw in f:
             line=raw.strip()
             if not line or line.startswith("#"): continue
-            parts=[p.strip() for p in line.split(",") ]
-            while len(parts)<6: parts.append("")
-            loc,name,ticker,down_str,up_str,desc = parts[:6]
+            loc,name,ticker,down_str,up_str,desc = split_stock_line(line)
             down=parse_float_or_none(down_str); up=parse_float_or_none(up_str)
-            if down is None and up is None: continue
+            if not ticker or (down is None and up is None): continue
             items.append({"loc":loc,"name":name,"ticker":ticker,"down":down,"up":up,"desc":desc})
     return items
 
@@ -194,13 +237,39 @@ def save_state(st): STATE_PATH.write_text(json.dumps(st,ensure_ascii=False),enco
 
 
 
+def next_threshold(kind: str, threshold: float, price: float, pct: float) -> float:
+    """알림 발송 후의 다음 임계값.
+
+    기본은 현재 임계값의 ±pct% 이다. 다만 가격이 임계값을 크게 뛰어넘어(갭 하락/급등)
+    그렇게 계산한 새 임계값마저 이미 돌파된 상태라면, 매일 같은 알림이 반복되므로
+    현재가를 기준으로 ±pct% 를 적용한다.
+    """
+    if kind == "down":
+        new = threshold * (1.0 - pct / 100.0)
+        if price <= new:
+            new = price * (1.0 - pct / 100.0)
+    else:
+        new = threshold * (1.0 + pct / 100.0)
+        if price >= new:
+            new = price * (1.0 + pct / 100.0)
+    return round(new, 2)
+
+def _same_price(a, b) -> bool:
+    return a is not None and b is not None and abs(a - b) < 0.005
+
 def update_stock_file(path: Path, updates: dict):
     """
     Updates the stock.txt file with new threshold values.
-    updates: { ticker: { 'down': float, 'up': float } }
+    updates: { ticker: { 'down': float, 'up': float, 'down_old': float, 'up_old': float } }
+
+    '<kind>_old' 가 주어지면 파일의 현재 값이 그 값과 같을 때만 바꾼다(compare-and-set).
+    알림 판정 이후 사용자가 대시보드 에디터에서 같은 종목의 임계값을 직접 고쳤다면
+    사용자의 값을 덮어쓰지 않기 위함이다.
+    반환: 실제로 값이 바뀐 [(ticker, kind, old_str, new_str), ...]
     """
+    applied = []
     if not updates:
-        return
+        return applied
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
         new_lines = []
@@ -209,7 +278,7 @@ def update_stock_file(path: Path, updates: dict):
             if not stripped or stripped.startswith("#"):
                 new_lines.append(line)
                 continue
-            
+
             # Use comma-separated logic
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 3:
@@ -218,20 +287,69 @@ def update_stock_file(path: Path, updates: dict):
                     upd = updates[ticker]
                     # loc, name, ticker, down, up, desc
                     while len(parts) < 6: parts.append("")
-                    
-                    if 'down' in upd and upd['down'] is not None:
-                        parts[3] = f"{upd['down']:.2f}"
-                    if 'up' in upd and upd['up'] is not None:
-                        parts[4] = f"{upd['up']:.2f}"
-                    
-                    # Reconstruct line. Use ", " for readability as in the example.
-                    line = ", ".join(parts)
+                    changed = False
+                    for kind, idx in (("down", 3), ("up", 4)):
+                        new = upd.get(kind)
+                        if new is None:
+                            continue
+                        expect = upd.get(kind + "_old")
+                        current = parse_float_or_none(parts[idx])
+                        if _same_price(current, new):
+                            continue   # 이미 반영됨
+                        if expect is not None and not _same_price(current, expect):
+                            print(f"{LOG_PREFIX}{ticker} {kind}: stock.txt 값({parts[idx] or '빈값'})이 "
+                                  f"알림 당시({expect:g})와 달라 자동 조정을 건너뜁니다 (사용자 수정 우선)")
+                            continue
+                        new_str = f"{new:.2f}"
+                        if parts[idx] != new_str:
+                            applied.append((ticker, kind, parts[idx], new_str))
+                            parts[idx] = new_str
+                            changed = True
+                    if changed:
+                        # Reconstruct line. Use ", " for readability as in the example.
+                        line = ", ".join(parts)
             new_lines.append(line)
-        
-        path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-        print(f"{LOG_PREFIX}stock.txt 임계값 업데이트 완료: {list(updates.keys())}")
+
+        if applied:
+            path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        print(f"{LOG_PREFIX}stock.txt 임계값 업데이트 완료: {[f'{t}|{k} {o}->{n}' for t, k, o, n in applied]}")
     except Exception as e:
         print(f"{LOG_PREFIX}파일 업데이트 중 오류 발생: {e}", file=sys.stderr)
+    return applied
+
+# ---------- Pending threshold updates (GitHub Actions push 용) ----------
+# 워크플로는 이 파일을 최신 origin/main 의 stock.txt 에 다시 적용(--apply-updates)해 push 한다.
+# 실행 도중 사용자가 에디터로 stock.txt 를 커밋해도 rebase 충돌 없이 반영하기 위함이다.
+def pending_updates_path():
+    p = os.getenv("STOCK_ALERT_PENDING_UPDATES", "").strip()
+    return Path(p) if p else None
+
+def load_pending_updates(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def save_pending_updates(path, updates: dict):
+    """아직 push 되지 못한 이전 실행분이 있으면 합친다 (최초의 old, 최신의 new 유지)."""
+    merged = load_pending_updates(path)
+    for tkr, upd in updates.items():
+        cur = merged.setdefault(tkr, {})
+        for kind in ("down", "up"):
+            if upd.get(kind) is None:
+                continue
+            cur[kind] = upd[kind]
+            cur.setdefault(kind + "_old", upd.get(kind + "_old"))
+    Path(path).write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+
+def apply_pending_updates(stocks_path=None, pending_path=None) -> int:
+    """--apply-updates: 보류 중인 임계값 조정을 stock.txt 에 적용한다. 반환: 바뀐 값의 수."""
+    pending_path = pending_path or pending_updates_path()
+    if not pending_path or not Path(pending_path).exists():
+        print(LOG_PREFIX + "보류 중인 임계값 조정 없음")
+        return 0
+    return len(update_stock_file(Path(stocks_path or STOCKS_PATH), load_pending_updates(pending_path)))
 
 def load_history(cfg):
     if not cfg.get("HISTORY_ENABLE", True):
@@ -458,7 +576,7 @@ def generate_html_body(cfg, ts_str, down_breaches, up_breaches, errors, rate_lim
         # Group by domain
         down_by_domain = {}
         for loc, n, t, p, th, nth, desc in down_breaches:
-            down_by_domain.setdefault(loc, []).append((n, t, p, th, nth, desc))
+            down_by_domain.setdefault(_esc(loc), []).append((_esc(n), _esc(t), p, th, nth, _esc(desc)))
             
         for domain, items in down_by_domain.items():
             down_html += f'<div style="font-weight: bold; margin-top: 15px; margin-bottom: 8px; color: #2c3e50; font-size: 15px; border-left: 3px solid #3498db; padding-left: 8px;">📂 {domain}</div>'
@@ -471,7 +589,7 @@ def generate_html_body(cfg, ts_str, down_breaches, up_breaches, errors, rate_lim
                     <div class="price-info">
                         현재가 <span class="price-value buy-value" style="color:#2563eb;">{p:.2f}</span>
                         ≤ 매수 목표 <span class="price-value buy-value" style="color:#2563eb;">{th:.2f}</span>
-                        ({down_pct:g}% 자동 하향: <span class="price-value buy-value" style="color:#2563eb;">{nth:.2f}</span>)
+                        (다음 매수 목표로 자동 하향: <span class="price-value buy-value" style="color:#2563eb;">{nth:.2f}</span>)
                     </div>
                 </div>
                 """
@@ -483,7 +601,7 @@ def generate_html_body(cfg, ts_str, down_breaches, up_breaches, errors, rate_lim
         # Group by domain
         up_by_domain = {}
         for loc, n, t, p, th, nth, desc in up_breaches:
-            up_by_domain.setdefault(loc, []).append((n, t, p, th, nth, desc))
+            up_by_domain.setdefault(_esc(loc), []).append((_esc(n), _esc(t), p, th, nth, _esc(desc)))
             
         for domain, items in up_by_domain.items():
             up_html += f'<div style="font-weight: bold; margin-top: 15px; margin-bottom: 8px; color: #2c3e50; font-size: 15px; border-left: 3px solid #e74c3c; padding-left: 8px;">📂 {domain}</div>'
@@ -496,19 +614,19 @@ def generate_html_body(cfg, ts_str, down_breaches, up_breaches, errors, rate_lim
                     <div class="price-info">
                         현재가 <span class="price-value sell-value" style="color:#dc2626;">{p:.2f}</span>
                         ≥ 매도 목표 <span class="price-value sell-value" style="color:#dc2626;">{th:.2f}</span>
-                        ({up_pct:g}% 자동 상향: <span class="price-value sell-value" style="color:#dc2626;">{nth:.2f}</span>)
+                        (다음 매도 목표로 자동 상향: <span class="price-value sell-value" style="color:#dc2626;">{nth:.2f}</span>)
                     </div>
                 </div>
                 """
 
     error_html = ""
     if errors:
-        items = "".join([f'<div class="error-item">• {e}</div>' for e in errors])
+        items = "".join([f'<div class="error-item">• {_esc(str(e))}</div>' for e in errors])
         error_html = f'<div class="error-section"><div class="error-title">⚠️ 조회 오류</div>{items}</div>'
 
     note_html = ""
     if rate_limited_notes:
-        items = "".join([f'<div class="note-item">• {x}</div>' for x in rate_limited_notes])
+        items = "".join([f'<div class="note-item">• {_esc(str(x))}</div>' for x in rate_limited_notes])
         note_html = f'<div class="note-section"><div class="note-title">ℹ️ 생략된 알림 (Rate-limit)</div>{items}</div>'
 
     html = f"""
@@ -596,6 +714,52 @@ def post_slack(url, username, icon_emoji, blocks):
 
 
 
+def send_slack_alert(cfg, ts_str, down_breaches, up_breaches, errors, rate_limited_notes):
+    """Slack Webhook 이 설정되어 있으면 임계 도달 알림을 전송한다."""
+    url = cfg.get("SLACK_WEBHOOK_URL")
+    if not url:
+        return
+    blocks = slack_blocks_header(ts_str)
+
+    # Group down breaches by domain
+    down_by_domain = {}
+    for loc, n, t, p, th, nth, desc in down_breaches:
+        down_by_domain.setdefault(loc, []).append((n, t, p, th, nth, desc))
+
+    # Group up breaches by domain
+    up_by_domain = {}
+    for loc, n, t, p, th, nth, desc in up_breaches:
+        up_by_domain.setdefault(loc, []).append((n, t, p, th, nth, desc))
+
+
+    # Add down breaches to blocks
+    if down_breaches:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📉 하한 돌파 (현재가 ≤ 하한)*"}})
+        for domain, items in down_by_domain.items():
+            domain_rows = []
+            for n, t, p, th, nth, desc in items:
+                item_str = f"- *{n}* `{t}` ({desc}): 현재가 `{p:.2f}` ≤ 하한가 `{th:.2f}` (자동 하향:`{nth:.2f}`)" if desc else f"- *{n}* `{t}`: 현재가 `{p:.2f}` ≤ 하한가 `{th:.2f}` (자동 하향:`{nth:.2f}`)"
+                domain_rows.append(item_str)
+            blocks += slack_blocks_section(f"📂 {domain}", domain_rows)
+
+    # Add up breaches to blocks
+    if up_breaches:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📈 상한 돌파 (현재가 ≥ 상한)*"}})
+        for domain, items in up_by_domain.items():
+            domain_rows = []
+            for n, t, p, th, nth, desc in items:
+                item_str = f"- *{n}* `{t}` ({desc}): 현재가 `{p:.2f}` ≥ 상한가 `{th:.2f}` (자동 상향:`{nth:.2f}`)" if desc else f"- *{n}* `{t}`: 현재가 `{p:.2f}` ≥ 상한가 `{th:.2f}` (자동 상향:`{nth:.2f}`)"
+                domain_rows.append(item_str)
+            blocks += slack_blocks_section(f"📂 {domain}", domain_rows)
+
+    if errors or rate_limited_notes:
+        blocks.append({"type":"divider"})
+        if errors:
+            blocks += slack_blocks_section("_(참고) 조회 오류_", [f"- {e}" for e in errors])
+        if rate_limited_notes:
+            blocks += slack_blocks_section("_(참고) rate-limit 생략_", [f"- {x}" for x in rate_limited_notes])
+    post_slack(url, cfg.get("SLACK_USERNAME","Stock-Alert-Bot"), cfg.get("SLACK_ICON_EMOJI",":bar_chart:"), blocks)
+
 # ---------- Rate-limit ----------
 def rl_reset_if_new_day(state, today):
     if state["alert_counters"].get("date") != today:
@@ -635,6 +799,18 @@ def rl_commit(state, ticker, kind, now_dt):
 
 # ---------- Main ----------
 def main():
+    if "--validate" in sys.argv:
+        problems = validate_stocks(STOCKS_PATH)
+        for no, level, msg in problems:
+            print(f"{STOCKS_PATH.name}:{no}: {'오류' if level=='error' else '경고'}: {msg}")
+        n_err = sum(1 for _, level, _ in problems if level == "error")
+        print(f"{LOG_PREFIX}stock.txt 검사 완료 — 오류 {n_err}건, 경고 {len(problems)-n_err}건")
+        if n_err: sys.exit(1)
+        return
+    if "--apply-updates" in sys.argv:
+        apply_pending_updates()
+        return
+
     cfg = load_config(CONFIG_PATH)
     validate_email_config(cfg)
     info_type = cfg.get("INFO_TYPE", "info").lower()
@@ -645,6 +821,13 @@ def main():
     if _test_mode_enabled():
         send_test_email(cfg, ts_str)
         return
+
+    # 형식이 잘못된 줄은 조용히 건너뛰지 않고 로그에 남긴다 (에디터로 직접 수정한 뒤의 오타 추적용)
+    try:
+        for no, level, msg in validate_stocks(STOCKS_PATH):
+            print(f"{LOG_PREFIX}stock.txt:{no}: {'오류' if level=='error' else '경고'}: {msg}", file=sys.stderr)
+    except Exception as e:
+        print(f"{LOG_PREFIX}stock.txt 검사 실패(무시): {e}", file=sys.stderr)
 
     stocks=load_stocks(STOCKS_PATH)
     state = load_state()
@@ -680,8 +863,7 @@ def main():
                     can, why = rl_can_send(cfg, pending_state, cfg["TZ"], tkr, "down", ts)
                     if can:
                         # [Mission] Update threshold
-                        down_pct = cfg["UPDATE_THRESHOLD_DOWN_PERCENT"]
-                        new_val = dth * (1.0 - (down_pct / 100.0))
+                        new_val = next_threshold("down", dth, price, cfg["UPDATE_THRESHOLD_DOWN_PERCENT"])
                         down_breaches.append((s["loc"], s["name"], tkr, price, dth, new_val, s.get("desc", "")))
                         pending_state["last_alert_date"][f"{tkr}|down"]=today
                         rl_commit(pending_state, tkr, "down", ts)
@@ -689,6 +871,7 @@ def main():
                         
                         if tkr not in updates: updates[tkr] = {}
                         updates[tkr]['down'] = new_val
+                        updates[tkr]['down_old'] = dth
                     else:
                         rate_limited_notes.append(f"{tkr}|down 제한({why})")
 
@@ -706,8 +889,7 @@ def main():
                     can, why = rl_can_send(cfg, pending_state, cfg["TZ"], tkr, "up", ts)
                     if can:
                         # [Mission] Update threshold
-                        up_pct = cfg["UPDATE_THRESHOLD_UP_PERCENT"]
-                        new_val = uth * (1.0 + (up_pct / 100.0))
+                        new_val = next_threshold("up", uth, price, cfg["UPDATE_THRESHOLD_UP_PERCENT"])
                         up_breaches.append((s["loc"], s["name"], tkr, price, uth, new_val, s.get("desc", "")))
                         pending_state["last_alert_date"][f"{tkr}|up"]=today
                         rl_commit(pending_state, tkr, "up", ts)
@@ -715,6 +897,7 @@ def main():
                         
                         if tkr not in updates: updates[tkr] = {}
                         updates[tkr]['up'] = new_val
+                        updates[tkr]['up_old'] = uth
                     else:
                         rate_limited_notes.append(f"{tkr}|up 제한({why})")
 
@@ -729,7 +912,10 @@ def main():
         html_body = generate_html_body(cfg, ts_str, down_breaches, up_breaches, errors, rate_limited_notes)
         
         try:
-            send_email_or_report(cfg, "[Stock Alert] 임계 도달 종목 (상/하한)", html_body, subtype="html")
+            subj_parts = []
+            if down_breaches: subj_parts.append(f"매수 {len(down_breaches)}")
+            if up_breaches: subj_parts.append(f"매도 {len(up_breaches)}")
+            send_email_or_report(cfg, f"[Stock Alert] 임계 도달 종목 ({' · '.join(subj_parts)})", html_body, subtype="html")
         except Exception as e:
             # 실패를 성공(exit 0)으로 숨기지 않는다. 워크플로가 실패 알림을 표시하며,
             # 아래 임계값 갱신/상태 저장도 실행되지 않는다.
@@ -738,50 +924,18 @@ def main():
         print(LOG_PREFIX+"메일 발송 완료")
         state = pending_state
 
-        url = cfg.get("SLACK_WEBHOOK_URL")
-        if url:
-            blocks = slack_blocks_header(ts_str)
-            
-            # Group down breaches by domain
-            down_by_domain = {}
-            for loc, n, t, p, th, nth, desc in down_breaches:
-                down_by_domain.setdefault(loc, []).append((n, t, p, th, nth, desc))
-                
-            # Group up breaches by domain
-            up_by_domain = {}
-            for loc, n, t, p, th, nth, desc in up_breaches:
-                up_by_domain.setdefault(loc, []).append((n, t, p, th, nth, desc))
+        # 메일이 나간 즉시 임계값/상태를 먼저 확정한다. 이후 단계(Slack 등)가 실패해도
+        # 임계값 조정이 누락되어 같은 알림 메일이 다시 나가는 일이 없도록 하기 위함이다.
+        pend = pending_updates_path()
+        if pend and updates:
+            save_pending_updates(pend, updates)
+        update_stock_file(STOCKS_PATH, updates)
+        save_state(state)
 
-            down_pct = cfg.get("UPDATE_THRESHOLD_DOWN_PERCENT", 10)
-            up_pct = cfg.get("UPDATE_THRESHOLD_UP_PERCENT", 10)
-
-            # Add down breaches to blocks
-            if down_breaches:
-                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📉 하한 돌파 (현재가 ≤ 하한)*"}})
-                for domain, items in down_by_domain.items():
-                    domain_rows = []
-                    for n, t, p, th, nth, desc in items:
-                        item_str = f"- *{n}* `{t}` ({desc}): 현재가 `{p:.2f}` ≤ 하한가 `{th:.2f}` ({down_pct:g}% 자동 하향:`{nth:.2f}`)" if desc else f"- *{n}* `{t}`: 현재가 `{p:.2f}` ≤ 하한가 `{th:.2f}` ({down_pct:g}% 자동 하향:`{nth:.2f}`)"
-                        domain_rows.append(item_str)
-                    blocks += slack_blocks_section(f"📂 {domain}", domain_rows)
-
-            # Add up breaches to blocks
-            if up_breaches:
-                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📈 상한 돌파 (현재가 ≥ 상한)*"}})
-                for domain, items in up_by_domain.items():
-                    domain_rows = []
-                    for n, t, p, th, nth, desc in items:
-                        item_str = f"- *{n}* `{t}` ({desc}): 현재가 `{p:.2f}` ≥ 상한가 `{th:.2f}` ({up_pct:g}% 자동 상향:`{nth:.2f}`)" if desc else f"- *{n}* `{t}`: 현재가 `{p:.2f}` ≥ 상한가 `{th:.2f}` ({up_pct:g}% 자동 상향:`{nth:.2f}`)"
-                        domain_rows.append(item_str)
-                    blocks += slack_blocks_section(f"📂 {domain}", domain_rows)
-
-            if errors or rate_limited_notes:
-                blocks.append({"type":"divider"})
-                if errors:
-                    blocks += slack_blocks_section("_(참고) 조회 오류_", [f"- {e}" for e in errors])
-                if rate_limited_notes:
-                    blocks += slack_blocks_section("_(참고) rate-limit 생략_", [f"- {x}" for x in rate_limited_notes])
-            post_slack(url, cfg.get("SLACK_USERNAME","Stock-Alert-Bot"), cfg.get("SLACK_ICON_EMOJI",":bar_chart:"), blocks)
+        try:
+            send_slack_alert(cfg, ts_str, down_breaches, up_breaches, errors, rate_limited_notes)
+        except Exception as e:
+            print(LOG_PREFIX+f"Slack 전송 중 오류(무시 — 메일은 발송됨): {e}", file=sys.stderr)
     else:
         note = []
         if rate_limited_notes: note.append("rate-limit 생략: "+", ".join(rate_limited_notes))
@@ -789,8 +943,6 @@ def main():
         if note: print(LOG_PREFIX+"; "+"; ".join(note), file=sys.stderr)
 
     if new_events: append_history(cfg, new_events)
-    if updates:
-        update_stock_file(STOCKS_PATH, updates)
     save_state(state)
 
 if __name__=="__main__":

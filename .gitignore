@@ -2,6 +2,7 @@
 
 data/history.json
 data/state.json
+data/threshold_updates.json
 
 # Python
 __pycache__/

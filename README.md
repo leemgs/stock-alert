@@ -118,6 +118,7 @@ sequenceDiagram
 | **주간 리포트**             | 주 1회 Slack 리포트 자동 발송 (지난 7일 상/하한 기록 요약)              |
 | **GitHub Actions 자동화** | 별도 서버 없이 1시간마다/주 1회 GitHub Actions로 자동 실행 가능         |
 | **임계값 자동 업데이트**      | 알림 발생 시 상한가는 10% 상향, 하한가는 10% 하향하여 자동 업데이트 및 깃허브 반영 |
+| **stock.txt 웹 에디터**     | 대시보드 [종목 관리](https://leemgs.github.io/stock-alert/#editor) 탭에서 `stock.txt`를 표 또는 텍스트로 직접 편집하고 GitHub에 바로 커밋 |
 
 ---
 
@@ -133,9 +134,12 @@ stock-alert/
 ├── docs/                          # GitHub Pages 대시보드
 │   ├── index.html
 │   ├── assets/site.js             # 접속 코드 게이트 (initAuth / unlock)
+│   ├── assets/stocktxt.js         # stock.txt 파서·형식 검사·병합 (에디터용)
 │   └── config/access.json         # 접속 코드의 SHA-256 해시(digest)·version
 ├── src/
-│   ├── multi_stock_alert.py
+│   ├── multi_stock_alert.py       # 알림 본체 (--validate: stock.txt 형식 검사)
+│   ├── sync_thresholds.sh         # 자동 조정된 임계값을 최신 main 의 stock.txt 에 반영·push
+│   ├── sync_dashboard.sh          # 대시보드 스냅샷을 stock.txt 와 동기화·push
 │   ├── weekly_report.py
 │   └── run.sh
 └── .github/
@@ -282,6 +286,23 @@ gh workflow run "Weekly Stock Report (Saturday 9 AM)"
 2.  **깃허브 자동 반영**:
     *   수정된 `stock.txt` 파일은 GitHub Actions 워크플로우를 통해 자동으로 **commit 및 push**되어 레포지토리에 반영됩니다.
     *   이를 통해 별도의 수동 수정 없이도 지속적인 가격 추적 및 단계별 알림이 가능합니다.
+3.  **동작 보장 규칙**:
+    *   임계값은 **알림 메일 발송이 성공한 경우에만** 조정됩니다. 메일이 실패하면 값과 상태를 그대로 두어 다음 실행에서 같은 알림을 다시 시도합니다.
+    *   가격이 임계값을 크게 뛰어넘어(갭 하락/급등) ±10% 조정한 값마저 이미 돌파된 상태라면, **현재가 기준 ±10%** 로 조정합니다(매일 같은 알림이 반복되는 것을 방지).
+    *   조정분은 push 직전에 **최신 `main`의 `stock.txt`에 다시 적용**합니다(`src/sync_thresholds.sh`). 실행 도중 에디터로 `stock.txt`를 고쳐도 충돌하지 않으며, 같은 종목의 값을 사용자가 직접 바꿨다면 **사용자 값이 우선**합니다.
+
+### ✏️ 대시보드에서 `stock.txt` 편집하기
+
+[종목 관리 탭](https://leemgs.github.io/stock-alert/#manage)에서 두 가지 방법으로 고칠 수 있습니다.
+
+| 방법 | 설명 |
+| --- | --- |
+| **표로 편집** | 종목별 추가·수정·삭제. “변경 내용 GitHub에 커밋”을 누르면 GitHub의 최신 `stock.txt`에 **바꾼 필드만** 병합해 커밋합니다(주석·줄 순서·봇이 조정한 다른 값 보존). |
+| **stock.txt 직접 편집** ([#editor](https://leemgs.github.io/stock-alert/#editor)) | GitHub의 최신 파일을 불러와 텍스트로 편집. 줄 번호와 함께 형식 오류(숫자 오타, 하락≥상승, 중복 티커 등)를 즉시 표시하고, 오류가 없을 때만 커밋할 수 있습니다. `Ctrl/⌘+S` 로 커밋. |
+
+*   커밋에는 **GitHub 연결 설정**의 Personal Access Token이 필요합니다. 이 저장소만 선택한 Fine-grained 토큰(**Contents: Read and write**)을 권장하며, 토큰은 해당 브라우저에만 저장됩니다.
+*   불러온 뒤 그 사이 파일이 바뀌었다면(봇의 자동 조정 등) 덮어쓰지 않고 커밋을 거절합니다. 다시 불러온 뒤 반영하세요. 작성 중인 내용은 브라우저에 임시 보관됩니다.
+*   커밋하면 `Dashboard Sync` 워크플로가 형식을 검사하고(`python src/multi_stock_alert.py --validate`), 임계값·새 종목·삭제를 1~3분 안에 대시보드에 반영합니다.
 
 ---
 

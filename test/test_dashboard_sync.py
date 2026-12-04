@@ -93,6 +93,50 @@ class SyncThresholdsTests(unittest.TestCase):
             self.assertEqual((t["name"], t["domain"], t["desc"]), ("제주항공", "여행", "새 설명"))
             self.assertEqual(out["domains"], ["여행"])
 
+    def test_ticker_removed_from_stock_txt_is_removed_from_dashboard(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            corn = {"name": "Corn", "domain": "농업", "ticker": "CORN", "desc": "", "down": 16.0, "up": 20.0,
+                    "current": 18.0, "series": [["2026-11-10", 18.0]]}
+            stock, hist = _write(tmp, ["항공, Jeju Air, 089590.KS, 3726, 7600, LCC"],
+                                 {"089590.KS": _jeju(), "CORN": corn})
+            changes = gdd.sync_thresholds(stock, hist)
+            self.assertEqual(changes, [("CORN", "removed", "Corn", None)])
+            out = json.loads(hist.read_text(encoding="utf-8"))
+            self.assertEqual(list(out["tickers"]), ["089590.KS"])
+            self.assertEqual(out["count"], 1)
+            self.assertEqual(out["domains"], ["항공"])
+
+    def test_empty_stock_txt_does_not_wipe_dashboard(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            stock, hist = _write(tmp, ["# 비어 있음"], {"089590.KS": _jeju()})
+            self.assertEqual(gdd.sync_thresholds(stock, hist), [])
+            self.assertIn("089590.KS", json.loads(hist.read_text(encoding="utf-8"))["tickers"])
+
+    def test_fetch_missing_adds_new_ticker_in_stock_txt_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            stock, hist = _write(
+                tmp,
+                ["농업, Teucrium Corn Fund, CORN, 16, 20, 옥수수",
+                 "항공, Jeju Air, 089590.KS, 3726, 7600, LCC",
+                 "농업, Broken, NOPE, 1, 2, x"],
+                {"089590.KS": _jeju()})
+
+            def fake(s):
+                if s["ticker"] == "NOPE":
+                    raise RuntimeError("가격 이력 없음")
+                return {"name": s["name"], "domain": s["loc"], "ticker": s["ticker"], "desc": s["desc"],
+                        "down": s["down"], "up": s["up"], "current": 18.0, "series": [["2026-11-10", 18.0]]}
+
+            changes = gdd.sync_thresholds(stock, hist, fetch_missing=True, fetcher=fake)
+            self.assertEqual(changes, [("CORN", "added", None, "Teucrium Corn Fund")])
+            out = json.loads(hist.read_text(encoding="utf-8"))
+            self.assertEqual(list(out["tickers"]), ["CORN", "089590.KS"])
+            self.assertEqual(out["count"], 2)
+            self.assertEqual(out["domains"], ["농업", "항공"])
+
     def test_missing_history_file_is_noop(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

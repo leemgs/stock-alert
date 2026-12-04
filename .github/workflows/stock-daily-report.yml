@@ -39,6 +39,7 @@ jobs:
           path: |
             data/state.json
             data/history.json
+            data/threshold_updates.json
           key: ${{ runner.os }}-stock-alert-state-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-stock-alert-state-
@@ -58,7 +59,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-
+      # 이전 실행에서 메일은 나갔지만 임계값 push 가 실패한 경우(캐시에 남은 조정분)를 먼저 반영한다.
+      - name: Push leftover threshold updates
+        if: ${{ github.event.inputs.test_email != 'true' }}
+        run: bash src/sync_thresholds.sh
 
       - name: Run alerts
         env:
@@ -68,30 +72,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # workflow_dispatch 에서 test_email 체크 시 샘플 테스트 메일 1회 발송 (스케줄 실행 시엔 빈 값)
           STOCK_ALERT_TEST: ${{ github.event.inputs.test_email }}
+          # 임계값 조정분을 파일로 남겨, 아래 단계가 최신 main 에 다시 적용해 push 한다
+          STOCK_ALERT_PENDING_UPDATES: data/threshold_updates.json
         run: |
           python src/multi_stock_alert.py
 
+      # 알림으로 조정된 임계값(±10%)을 최신 main 의 stock.txt 에 적용해 push 한다.
+      # 실행 도중 대시보드 에디터로 stock.txt 가 커밋돼도 충돌하지 않으며, 사용자가 직접 고친 값은 유지한다.
       - name: Sync stock.txt back and commit
         if: success()
-        run: |
-          if git diff --quiet data/stock.txt; then
-            echo "No changes in stock.txt"
-            exit 0
-          fi
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git add data/stock.txt
-          git commit -m "[Stock Alert] Update thresholds (+/- 10%)"
-          # 실행이 잦아져 다른 워크플로(대시보드 데이터)와 push 가 겹칠 수 있으므로 rebase 후 push (최대 4회 재시도)
-          for i in 1 2 3 4; do
-            if git pull --rebase origin main && git push; then
-              exit 0
-            fi
-            git rebase --abort 2>/dev/null || true
-            sleep $((i * 5))
-          done
-          echo "stock.txt 임계값 push 실패" >&2
-          exit 1
+        run: bash src/sync_thresholds.sh
 
       # 대시보드는 docs/data/history.json(스냅샷)을 읽는데, 이 스냅샷은 하루 2회만 재생성되어
       # stock.txt 의 임계값 자동 조정(±10%)이 화면에 반영되지 않고 어긋났다.
@@ -108,4 +98,5 @@ jobs:
           path: |
             data/state.json
             data/history.json
+            data/threshold_updates.json
           key: ${{ runner.os }}-stock-alert-state-${{ github.run_id }}

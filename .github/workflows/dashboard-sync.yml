@@ -36,5 +36,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # 에디터/웹에서 고친 stock.txt 의 형식 오류(숫자 오타, 중복 티커 등)를 줄 번호와 함께 알려 준다.
+      # 오류가 있어도 아래 동기화는 계속 진행하고, 마지막에 실행을 실패로 표시한다.
+      - name: Validate stock.txt
+        id: validate
+        continue-on-error: true
+        run: python src/multi_stock_alert.py --validate
+
+      # --fetch-missing: 새로 추가된 종목만 시세를 수집해 대시보드에 바로 표시한다.
       - name: Sync dashboard thresholds
-        run: bash src/sync_dashboard.sh
+        run: bash src/sync_dashboard.sh --fetch-missing
+
+      - name: Fail if stock.txt has format errors
+        if: steps.validate.outcome == 'failure'
+        run: |
+          echo "::error file=data/stock.txt::stock.txt 형식 오류가 있습니다. 'Validate stock.txt' 단계의 로그를 확인하세요."
+          exit 1

@@ -55,9 +55,10 @@ def parse_float_or_none(s):
     if not s:
         return None
     try:
-        return float(s)
+        v = float(s)
     except Exception:
         return None
+    return v if math.isfinite(v) else None
 
 
 def load_stocks(path: Path):
@@ -71,10 +72,11 @@ def load_stocks(path: Path):
             parts = [p.strip() for p in line.split(",")]
             while len(parts) < 6:
                 parts.append("")
-            loc, name, ticker, down_str, up_str, desc = parts[:6]
+            loc, name, ticker, down_str, up_str = parts[:5]
+            desc = ", ".join(parts[5:]).strip()   # 설명 안의 쉼표 보존
             down = parse_float_or_none(down_str)
             up = parse_float_or_none(up_str)
-            if down is None and up is None:
+            if not ticker or (down is None and up is None):
                 continue
             items.append({
                 "loc": loc, "name": name, "ticker": ticker,
@@ -237,13 +239,19 @@ def fetch_ticker(stock):
     }
 
 
-def sync_thresholds(stocks_path=STOCKS_PATH, history_path=OUT_PATH):
+def sync_thresholds(stocks_path=STOCKS_PATH, history_path=OUT_PATH, fetch_missing=False, fetcher=None):
     """history.json 의 임계값/이름/도메인/설명을 stock.txt 와 일치시킨다.
 
     대시보드는 history.json(스냅샷)을 읽지만 임계값은 알림 발동 시 stock.txt 에서
     수시로 바뀐다(±10% 자동 조정). 시세를 다시 수집하지 않고(네트워크 호출 없음)
     이 필드들만 맞춰서 화면의 임계값이 stock.txt 와 어긋나지 않게 한다.
     시세·차트·generated_at 은 건드리지 않으며, 변경이 없으면 파일을 쓰지 않는다.
+
+    - stock.txt 에서 삭제된 종목은 history.json 에서도 제거한다(에디터에서 지운 종목이
+      다음 전체 수집 때까지 화면에 남는 문제 방지).
+    - fetch_missing=True 이면 stock.txt 에 새로 추가된 종목만 시세를 수집해 추가한다
+      (에디터에서 추가한 종목이 바로 화면에 나타나도록). 수집 실패는 무시하고 다음
+      전체 수집에 맡긴다.
 
     반환: [(ticker, field, old, new), ...]
     """
@@ -257,7 +265,15 @@ def sync_thresholds(stocks_path=STOCKS_PATH, history_path=OUT_PATH):
     changes = []
     for s in stocks:
         t = tickers.get(s["ticker"])
-        if t is None:      # 아직 시세가 수집되지 않은 신규 종목 — 다음 전체 수집 때 추가됨
+        if t is None:      # 아직 시세가 수집되지 않은 신규 종목
+            if not fetch_missing:
+                continue   # 다음 전체 수집 때 추가됨
+            try:
+                tickers[s["ticker"]] = (fetcher or fetch_ticker)(s)
+                changes.append((s["ticker"], "added", None, s["name"]))
+            except Exception as e:
+                print(f"[dashboard] 신규 종목 {s['ticker']} 수집 실패(다음 전체 수집 때 재시도): {e}",
+                      file=sys.stderr)
             continue
         want = {"name": s["name"], "domain": s["loc"], "desc": s["desc"],
                 "down": s["down"], "up": s["up"]}
@@ -266,11 +282,21 @@ def sync_thresholds(stocks_path=STOCKS_PATH, history_path=OUT_PATH):
                 changes.append((s["ticker"], field, t.get(field), new))
                 t[field] = new
 
+    wanted = {s["ticker"] for s in stocks}
+    if wanted:             # stock.txt 가 비어 있으면(파손 등) 대시보드를 통째로 비우지 않는다
+        for tkr in [k for k in tickers if k not in wanted]:
+            changes.append((tkr, "removed", tickers[tkr].get("name"), None))
+            del tickers[tkr]
+
     if changes:
-        if any(field == "domain" for _, field, _, _ in changes):
+        # stock.txt 순서대로 재정렬(추가/삭제가 있을 때만) 및 도메인/개수 갱신
+        if any(field in ("added", "removed") for _, field, _, _ in changes):
+            data["tickers"] = {s["ticker"]: tickers[s["ticker"]] for s in stocks if s["ticker"] in tickers}
+            data["count"] = len(data["tickers"])
+        if any(field in ("domain", "added", "removed") for _, field, _, _ in changes):
             domains = []
             for s in stocks:
-                if s["loc"] and s["loc"] not in domains:
+                if s["loc"] and s["loc"] not in domains and s["ticker"] in tickers:
                     domains.append(s["loc"])
             data["domains"] = domains
         history_path.write_text(
@@ -282,7 +308,7 @@ def sync_thresholds(stocks_path=STOCKS_PATH, history_path=OUT_PATH):
 
 def main():
     if "--sync-thresholds" in sys.argv:
-        changes = sync_thresholds()
+        changes = sync_thresholds(fetch_missing="--fetch-missing" in sys.argv)
         for tkr, field, old, new in changes:
             print(f"[dashboard] 동기화 {tkr} {field}: {old!r} -> {new!r}")
         print(f"[dashboard] 임계값 동기화 완료 (변경 {len(changes)}건)")
