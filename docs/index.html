@@ -108,6 +108,7 @@
   .delta{font-size:12.5px; font-weight:700; font-variant-numeric:tabular-nums; display:inline-flex; align-items:center; gap:3px}
   .delta.up{color:var(--up)} .delta.down{color:var(--down)} .delta.flat{color:var(--muted)}
   .target-buy{color:var(--down)!important;font-weight:750}
+  td.cur-price{color:var(--good); font-weight:700}   /* 종목 관리 표의 현재가 */
   .target-sell{color:var(--up)!important;font-weight:750}
   .spark{width:100%; height:44px; display:block; margin:8px 0 6px}
   .rangebar{margin-top:4px}
@@ -878,7 +879,7 @@ function renderEditor(){
       <td>${esc(e.domain)}</td>
       <td><b>${esc(e.name)}</b></td>
       <td style="font-variant-numeric:tabular-nums">${esc(e.ticker)}</td>
-      <td class="num">${fmtPrice(pd?pd.current:null,currency)}</td>
+      <td class="num cur-price">${fmtPrice(pd?pd.current:null,currency)}</td>
       <td class="num">${fmtPrice(pd?pd.week52_low:null,currency)}</td>
       <td class="num">${fmtPrice(pd?pd.week52_high:null,currency)}</td>
       <td class="num target-buy">${e.down??""}</td>
