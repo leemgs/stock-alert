@@ -18,7 +18,7 @@ IT, ASML Holding N.V., ASML, 550, 1996.5, 반도체 미세공정 필수 장비�
 IT, Tencent Holdings, 0700.HK, 250, 700, 중국 최대 소셜 미디어(WeChat)/온라인 게임 퍼블리싱 및 핀테크 플랫폼
 
 # === SW ===
-SW, Oracle Corporation, ORCL, 100, 300, 기업용 데이터베이스 솔루션 및 클라우드 인프라(OCI) 서비스
+SW, Oracle Corporation, ORCL, 90.00, 300, 기업용 데이터베이스 솔루션 및 클라우드 인프라(OCI) 서비스
 SW, Kakao Games, 293490.KQ, 6495.39, 42000, 모바일/PC 게임 퍼블리싱 및 멀티플랫폼 게임 콘텐츠 개발
 
 # === 로봇 ===
