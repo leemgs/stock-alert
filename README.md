@@ -271,8 +271,129 @@ gh workflow run "Weekly Stock Report (Saturday 9 AM)"
 
 ### 3️⃣ 실행 주기 (UTC 기준)
 
-* 알림: `0 */1 * * *` → 1시간마다
+* 알림: `47 * * * *` → 매시 47분 상시 실행 + `7,22,37,52 0-6 * * 1-5` → 한국 장중(평일 09:07~15:52 KST) 15분마다
+  (GitHub 스케줄은 보장되지 않아 실제 실행이 크게 줄어들 수 있습니다 → 아래 4️⃣ 외부 스케줄러 참고)
 * 리포트: `0 0 * * 6` → 매주 토요일 09:00 (KST)
+
+### 4️⃣ (권장) 외부 스케줄러로 실행 시각 보장하기
+
+GitHub Actions 의 `schedule` 은 **best-effort** 입니다. 부하가 큰 시간대에는 실행이 늦어지거나 건너뛰어져서,
+설정은 "매시 + 장중 15분"이어도 실제로는 **하루 몇 번**만 도는 경우가 많습니다. 알림은 "실행되는 순간의 가격"으로
+판정하므로 실행이 드물면 장중에 잠깐 임계값을 넘었다 돌아온 경우를 놓칠 수 있습니다.
+
+해결책은 **외부 스케줄러가 정해진 시각에 GitHub API(`workflow_dispatch`)로 워크플로를 직접 실행**시키는 것입니다.
+
+* GitHub 의 `schedule` 은 **그대로 두세요**(예비 수단). 두 경로가 겹쳐 실행돼도 안전합니다 —
+  같은 날 같은 알림은 `DAILY_DEDUP` 으로, 종목·방향당 하루 2회·최소 60분 간격으로 제한되고, 워크플로 `concurrency` 로 동시에 둘 이상 실행되지 않습니다(대기 중인 중복 실행은 최신 것으로 대체).
+* 서버 없이 쓸 수 있는 무료 서비스(예: cron-job.org, Cloudflare Workers Cron Trigger)나 자신의 서버 `crontab` 모두 가능합니다.
+
+#### ① 토큰 발급 (최소 권한)
+
+GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**
+
+| 항목 | 값 |
+| --- | --- |
+| Repository access | **Only select repositories** → 이 저장소만 선택 |
+| Repository permissions | **Actions: Read and write** (그 외 권한은 추가하지 않음. `Metadata: Read-only` 는 자동 포함) |
+| Expiration | 만료일 지정 (예: 90일) — 만료 전에 교체해야 알림 호출이 끊기지 않습니다 |
+
+> ⚠️ 이 토큰은 저장소의 워크플로를 실행·취소할 수 있습니다. **저장소·README·이슈에 절대 붙여 넣지 말고**, 스케줄러의 비밀 값(헤더/시크릿) 저장 기능에만 넣으세요.
+> 유출이 의심되면 즉시 같은 화면에서 폐기(Delete)하세요.
+
+#### ② 호출 테스트 (curl)
+
+```bash
+curl -i -X POST \
+  -H "Accept: application/vnd.github+json" \
+  -H "Authorization: Bearer <발급한_토큰>" \
+  -H "X-GitHub-Api-Version: 2022-11-28" \
+  https://api.github.com/repos/<owner>/<repo>/actions/workflows/stock-daily-report.yml/dispatches \
+  -d '{"ref":"main"}'
+```
+
+* `<owner>/<repo>` 는 본인 저장소로 바꿉니다 (예: `leemgs/stock-alert`).
+* **성공은 `HTTP 204`(본문 없음)** 입니다. 곧바로 저장소 **Actions 탭**에 `event: workflow_dispatch` 실행이 생깁니다.
+* ⚠️ 본문에 `inputs` 를 넣지 마세요. 특히 `{"ref":"main","inputs":{"test_email":"true"}}` 는 임계값과 무관하게 **테스트 메일을 발송**합니다.
+  (평소 호출은 `{"ref":"main"}` 만 보냅니다. 임계값을 넘은 종목이 없으면 메일은 나가지 않습니다.)
+
+#### ③ 스케줄러 등록 — cron-job.org 예시
+
+작업(Cron job)을 아래 값으로 만듭니다. (화면 이름은 서비스마다 조금씩 다를 수 있습니다.)
+
+| 항목 | 값 |
+| --- | --- |
+| URL | ②의 `.../dispatches` 주소 |
+| 요청 방식 | `POST` |
+| 헤더 | `Accept: application/vnd.github+json` · `Authorization: Bearer <토큰>` · `X-GitHub-Api-Version: 2022-11-28` |
+| 요청 본문 | `{"ref":"main"}` |
+| 성공 판정 | HTTP `204` |
+| 실패 알림 | 켜기 (토큰 만료·권한 오류를 바로 알 수 있습니다) |
+
+두 개의 작업을 권장합니다. 시간대는 반드시 **Asia/Seoul** 로 지정하세요.
+
+| 작업 | 요일 | 시 | 분 | 용도 |
+| --- | --- | --- | --- | --- |
+| 한국 장중 | 월~금 | 9~15 | 0,10,20,30,40,50 | 09:00~15:50, 10분마다 (마감 15:30 이후 종가 반영 포함) |
+| 상시 | 매일 | 매시 | 20 | 미국·일본·홍콩·코인 등 나머지 종목 점검 |
+
+> `crontab` 표기로는 한국 장중 = `*/10 9-15 * * 1-5`, 상시 = `20 * * * *` (모두 KST 기준) 입니다.
+
+#### 대안 A — Cloudflare Workers Cron Trigger
+
+토큰은 Worker 의 **Secret**(`GH_TOKEN`)으로 저장합니다. (Cloudflare 크론은 **UTC** 기준입니다.)
+
+```js
+// src/index.js
+export default {
+  async scheduled(event, env, ctx) {
+    const res = await fetch(
+      "https://api.github.com/repos/<owner>/<repo>/actions/workflows/stock-daily-report.yml/dispatches",
+      {
+        method: "POST",
+        headers: {
+          "Accept": "application/vnd.github+json",
+          "Authorization": `Bearer ${env.GH_TOKEN}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "stock-alert-scheduler",   // GitHub API 는 User-Agent 가 필수입니다
+        },
+        body: JSON.stringify({ ref: "main" }),
+      },
+    );
+    if (res.status !== 204) throw new Error(`dispatch failed: ${res.status} ${await res.text()}`);
+  },
+};
+```
+
+```toml
+# wrangler.toml  (UTC 기준: 한국 09:00~15:50 = 00:00~06:50 UTC)
+[triggers]
+crons = ["*/10 0-6 * * 1-5", "20 * * * *"]
+```
+
+#### 대안 B — 직접 운영하는 서버의 crontab
+
+```bash
+# crontab -e   (토큰은 chmod 600 파일에 두고 읽어서 사용하세요)
+CRON_TZ=Asia/Seoul
+*/10 9-15 * * 1-5  . $HOME/.stock-alert-token && curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28" https://api.github.com/repos/<owner>/<repo>/actions/workflows/stock-daily-report.yml/dispatches -d '{"ref":"main"}'
+20 * * * *         . $HOME/.stock-alert-token && curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2022-11-28" https://api.github.com/repos/<owner>/<repo>/actions/workflows/stock-daily-report.yml/dispatches -d '{"ref":"main"}'
+```
+
+`~/.stock-alert-token` 에는 `export GH_TOKEN=<토큰>` 한 줄만 둡니다. (`CRON_TZ` 를 지원하지 않는 cron 이면 서버 시간대에 맞춰 시각을 환산하세요.)
+
+#### ④ 동작 확인과 문제 해결
+
+1. 스케줄러의 **지금 실행(Run now)** 으로 한 번 호출합니다.
+2. 저장소 **Actions 탭 → Daily Stock Report** 에 `workflow_dispatch` 실행이 생기고 성공하면 완료입니다.
+3. 며칠 뒤 실행 이력에서 `workflow_dispatch` 실행이 장중에 10분 간격으로 쌓이는지 확인하세요.
+
+| 응답 | 원인 / 조치 |
+| --- | --- |
+| `204` | 정상 |
+| `401` | 토큰이 틀렸거나 **만료/폐기**됨 → 새 토큰 발급 후 스케줄러의 헤더 값 교체 |
+| `403` | 토큰에 **Actions: Read and write** 권한이 없음 (또는 조직 정책이 토큰 사용을 막음) |
+| `404` | 저장소·워크플로 파일명 오타, 또는 토큰의 Repository access 에 이 저장소가 빠져 있음 |
+| `422` | `ref` 브랜치가 없거나, 해당 워크플로에 `workflow_dispatch` 트리거가 없음 |
 
 ---
 
