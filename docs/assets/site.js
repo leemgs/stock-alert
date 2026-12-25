@@ -4,8 +4,10 @@
  *
  *  - docs/config/access.json 에는 접속 코드의 SHA-256 해시(digest)와 version 만 저장합니다(평문 금지).
  *    digest 는 문자열 1개 또는 배열(접속 코드 여러 개)입니다.
- *  - 입력한 코드를 브라우저에서 SHA-256 으로 해시해 digest 와 비교하고, 일치하면 sessionStorage 에
- *    접근 허용 상태를 기록합니다(탭/브라우저를 닫으면 사라짐).
+ *  - 입력한 코드를 브라우저에서 SHA-256 으로 해시해 digest 와 비교하고, 일치하면 일치한 digest 를
+ *    localStorage 의 공통 키(leemgs_pages_access_v1)에 기록합니다. leemgs.github.io 의 다른 프로젝트
+ *    사이트와 같은 origin 이라 한 번 입력하면 브라우저를 닫았다 열거나 다른 프로젝트로 옮겨도 다시
+ *    입력하지 않아도 됩니다. access.json 에서 해당 digest 가 빠지면 허용이 자동 무효화됩니다.
  *  - 설정(access.json)을 읽지 못하면 열어 주지 않습니다(fail-closed).
  *
  * ⚠️ 정적 사이트의 간단한 접근 제한이며, 민감정보 보호 목적이 아닙니다.
@@ -16,7 +18,8 @@
 (function () {
   "use strict";
 
-  var SS_KEY = "stockalert.access";          // sessionStorage: 접근 허용 상태 {v, d}
+  var SS_KEY = "stockalert.access";          // 레거시(같은 탭 유지용) sessionStorage: 접근 허용 상태 {v, d}
+  var LS_KEY = "leemgs_pages_access_v1";     // leemgs.github.io 공통 허용 키(localStorage): 일치한 digest
   var SS_FAIL = "stockalert.access.fail";    // sessionStorage: 연속 실패 횟수
   var SS_UNTIL = "stockalert.access.until";  // sessionStorage: 재시도 가능 시각(ms)
   var MAX_FREE_TRIES = 5;                    // 이후 실패마다 대기 시간(초)이 2배씩 늘어남 (최대 60초)
@@ -150,13 +153,20 @@
     });
   }
   function readToken() {
-    try { return JSON.parse(sessionStorage.getItem(SS_KEY) || "null"); } catch (_) { return null; }
+    try { var v = localStorage.getItem(LS_KEY); if (v) return String(v).toLowerCase(); } catch (_) {}
+    try { var s = sessionStorage.getItem(LS_KEY); if (s) return String(s).toLowerCase(); } catch (_) {}
+    return null;
+  }
+  function writeToken(digest) {
+    var d = String(digest || "").toLowerCase();
+    try { localStorage.setItem(LS_KEY, d); } catch (_) {}
+    try { sessionStorage.setItem(LS_KEY, d); } catch (_) {}
   }
   function tokenValid(c) {
     var t = readToken();
-    // version 이 같고, 세션을 연 코드의 digest 가 아직 허용 목록에 있어야 유효
-    // → 코드를 바꾸거나 폐기하면 그 코드로 들어온 기존 세션이 즉시 무효화된다.
-    return !!t && t.v === c.version && c.digests.some(function (d) { return sameHex(t.d || "", d); });
+    // 세션을 연 코드의 digest 가 아직 허용 목록에 있어야 유효
+    // → 코드를 바꾸거나 폐기하면 그 코드로 들어온 기존 허용은 즉시 무효화된다.
+    return !!t && c.digests.some(function (d) { return sameHex(t, d); });
   }
   function grant() {
     root.classList.remove("access-locked");
@@ -177,6 +187,7 @@
         var matched = null;   // 목록 전체를 끝까지 비교한다(일치 위치에 따른 조기 종료 없음)
         c.digests.forEach(function (d) { if (sameHex(h, d)) matched = d; });
         if (!matched) return false;
+        writeToken(matched);
         try {
           sessionStorage.setItem(SS_KEY, JSON.stringify({ v: c.version, d: matched }));
           sessionStorage.removeItem(SS_FAIL); sessionStorage.removeItem(SS_UNTIL);
@@ -189,7 +200,8 @@
 
   /** 접근 허용 상태를 지우고 게이트를 다시 표시한다. */
   function lockSite() {
-    try { sessionStorage.removeItem(SS_KEY); } catch (_) {}
+    try { localStorage.removeItem(LS_KEY); } catch (_) {}
+    try { sessionStorage.removeItem(LS_KEY); sessionStorage.removeItem(SS_KEY); } catch (_) {}
     location.reload();
   }
 
