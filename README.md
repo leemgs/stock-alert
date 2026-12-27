@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/repo-logo.svg" alt="stock-alert logo" width="100%">
+</p>
+
 
 ---
 
