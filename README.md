@@ -554,3 +554,9 @@ Subject: [Stock Alert] 임계 도달 종목 (상/하한)
   - Ticker (22310.KQ)으로 조회 - https://finance.yahoo.com/quote/223310.KQ/
 
 ---
+
+### 대시보드 텍스트 편집기 오프라인 테스트
+
+`node --test test/test_stocktxt_keys.js` 명령으로 합성 데이터만 사용하는
+텍스트 편집기의 특수 문자열 키 검증·병합·차이 계산 회귀 테스트를 실행할 수 있습니다.
+이 테스트는 네트워크나 실제 종목 설정을 사용하지 않습니다.

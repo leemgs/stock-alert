@@ -66,7 +66,7 @@
 
   /** 형식 검사. 반환: {problems:[{line, level:"error"|"warn", msg}], errors, warnings, count} */
   function validate(text) {
-    var problems = [], seen = {}, count = 0;
+    var problems = [], seen = Object.create(null), count = 0;
     function add(line, level, msg) { problems.push({ line: line, level: level, msg: msg }); }
     parseLines(text).forEach(function (l) {
       if (l.kind !== "entry") return;
@@ -117,13 +117,13 @@
    *  반환: {text, changed:[티커], added:[티커], removed:[티커]}
    */
   function mergeEdits(remoteText, base, local) {
-    var bm = {}, lm = {};
+    var bm = Object.create(null), lm = Object.create(null);
     (base || []).map(norm).forEach(function (e) { bm[e.ticker] = e; });
     var loc = (local || []).map(norm);
     loc.forEach(function (e) { lm[e.ticker] = e; });
 
     var FIELDS = ["domain", "name", "down", "up", "desc"];
-    var edits = {}, adds = [], addMap = {}, removes = {};
+    var edits = Object.create(null), adds = [], addMap = Object.create(null), removes = Object.create(null);
     loc.forEach(function (l) {
       var b = bm[l.ticker];
       if (!b) { adds.push(l); addMap[l.ticker] = l; return; }
@@ -132,7 +132,7 @@
     });
     Object.keys(bm).forEach(function (t) { if (!lm[t]) removes[t] = true; });
 
-    var out = [], changed = [], removed = [], moved = [], seenRemote = {};
+    var out = [], changed = [], removed = [], moved = [], seenRemote = Object.create(null);
     parseLines(remoteText).forEach(function (l) {
       if (l.kind !== "entry" || !l.entry.ticker) { out.push(l.raw); return; }
       var t = l.entry.ticker;
@@ -186,7 +186,7 @@
 
   /** 줄 단위 변경 요약 (커밋 전 확인용). 반환: {added, removed} */
   function diffStat(oldText, newText) {
-    var count = {}, added = 0, removed = 0;
+    var count = Object.create(null), added = 0, removed = 0;
     splitLines(oldText).forEach(function (l) { count[l] = (count[l] || 0) + 1; });
     splitLines(newText).forEach(function (l) { if (count[l] > 0) count[l]--; else added++; });
     Object.keys(count).forEach(function (k) { removed += count[k]; });
