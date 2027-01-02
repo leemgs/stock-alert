@@ -294,6 +294,26 @@
     *{transition:none !important; scroll-behavior:auto !important}
     .card:hover{transform:none}
   }
+  /* ---- 도메인 구성 패널 (renderDomainMap) ---- */
+  .domain-map{margin:0 0 10px;padding:14px 16px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-1);box-shadow:var(--shadow)}
+  .domain-map h2{font-size:16px;letter-spacing:-.02em;margin:0}
+  .dm-h3{font-size:13px;margin:14px 0 6px;color:var(--text-secondary)}
+  .dm-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11.5px;color:var(--text-secondary);margin-bottom:8px}
+  .dm-k{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+  .dm-down{background:var(--down)} .dm-up{background:var(--up)} .dm-none{background:var(--baseline)}
+  .dm-miss{background:repeating-linear-gradient(45deg,var(--grid) 0 3px,transparent 3px 6px);border:1px solid var(--baseline)}
+  .dm-rows{display:grid;gap:5px}
+  .dm-row{display:grid;grid-template-columns:64px minmax(0,1fr) 44px;align-items:center;gap:8px;width:100%;padding:3px 4px;border:1px solid transparent;border-radius:8px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+  .dm-row:hover,.dm-row:focus-visible{border-color:var(--border);background:var(--surface-2);outline:none}
+  .dm-row.active{border-color:var(--series-1)}
+  .dm-name{font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dm-bar{display:flex;height:16px;border-radius:5px;overflow:hidden;background:var(--grid)}
+  .dm-bar span{display:block;height:100%;min-width:2px}
+  .dm-n{font-size:12px;font-weight:700;text-align:right;font-variant-numeric:tabular-nums}
+  .dm-targets{display:flex;height:22px;border-radius:6px;overflow:hidden;background:var(--grid)}
+  .dm-targets span{display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;min-width:2px}
+  .dm-tlegend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:11.5px;color:var(--text-secondary);margin-top:6px}
+  @media (max-width:520px){ .dm-row{grid-template-columns:52px minmax(0,1fr) 38px} }
 </style>
 </head>
 <body>
@@ -335,6 +355,22 @@
         <div class="rule-state up-rule"><b>↑ 상승알림</b><span class="rule-label">현재값 ≥ 상단 기준</span><span>상단 목표가 도달</span></div>
       </div>
       <p class="rule-caption">두 목표가가 모두 설정되고 하단 &lt; 상단인 경우의 관계를 나타냅니다. 칸 너비는 가격 간격이나 확률을 뜻하지 않습니다. <strong>시세 누락은 알림 없음과 다릅니다.</strong> 알림은 주문이나 체결을 뜻하지 않습니다.</p>
+    </section>
+
+    <!-- 도메인 구성 패널: renderDomainMap() · 종목 구조만 집계(시세 방향·투자 판단 없음) -->
+    <section class="domain-map" id="domainMap" aria-labelledby="domain-map-title">
+      <header class="rule-brief-head">
+        <h2 id="domain-map-title">도메인별 종목 구성</h2>
+        <span class="rule-kicker">구조 집계 · 막대를 누르면 그 도메인만 보기</span>
+      </header>
+      <div class="dm-legend" aria-hidden="true">
+        <span><i class="dm-k dm-down"></i>하락알림 구간</span><span><i class="dm-k dm-up"></i>상승알림 구간</span>
+        <span><i class="dm-k dm-none"></i>알림 없음</span><span><i class="dm-k dm-miss"></i>시세 없음</span>
+      </div>
+      <div class="dm-rows" id="dmRows"></div>
+      <h3 class="dm-h3">목표가 설정 상태</h3>
+      <div class="dm-targets" id="dmTargets"></div>
+      <p class="rule-caption" id="dmSource"></p>
     </section>
 
     <details class="reading-guide">
@@ -793,7 +829,7 @@ function renderTiles(){
 function renderChips(){
   const doms=["ALL",...domainList()];
   $("#domainChips").innerHTML=doms.map(d=>`<button class="chip ${state.domain===d?"active":""}" data-d="${esc(d)}">${d==="ALL"?"전체":esc(d)}</button>`).join("");
-  $$("#domainChips .chip").forEach(c=>c.onclick=()=>{ state.domain=c.dataset.d; renderChips(); renderGrid(); });
+  $$("#domainChips .chip").forEach(c=>c.onclick=()=>{ state.domain=c.dataset.d; renderChips(); renderGrid(); renderDomainMap(); });
 }
 /* 종목명 검색 보조: 한글/영문 별칭 (검색어 매칭용, 티커 기준) */
 const NAME_ALIAS={
@@ -1354,7 +1390,41 @@ function setEditMode(m){
 }
 
 /* ---------- glue ---------- */
-function refreshAll(){ rebuildEntries(); renderTiles(); renderChips(); renderGrid(); renderEditor(); renderOverlayBanner(); }
+/* 도메인별 종목 구성: ENTRIES(data/history.json 스냅샷 + 현재 종목 목록)의 구조만 센다 */
+function renderDomainMap(){
+  const box=$("#dmRows"); if(!box) return;
+  const doms=domainList();
+  const rows=doms.map(d=>{
+    const es=ENTRIES.filter(e=>e.domain===d);
+    return {d, n:es.length,
+      down:es.filter(e=>e.alert==="buy").length, up:es.filter(e=>e.alert==="sell").length,
+      miss:es.filter(e=>!e.hasData).length, none:es.filter(e=>e.hasData&&!e.alert).length};
+  });
+  const max=Math.max(1,...rows.map(r=>r.n));
+  const seg=(n,tot,bg,label)=>n?`<span style="width:${(n/tot*100).toFixed(2)}%;background:${bg}" title="${label} ${n}"></span>`:"";
+  const MISS="repeating-linear-gradient(45deg,var(--baseline) 0 3px,transparent 3px 6px)";
+  box.innerHTML=rows.map(r=>`<button type="button" class="dm-row${state.domain===r.d?" active":""}" data-d="${esc(r.d)}"
+      aria-label="${esc(r.d)} ${r.n}종목: 하락알림 ${r.down}, 상승알림 ${r.up}, 알림 없음 ${r.none}, 시세 없음 ${r.miss}">
+      <span class="dm-name">${esc(r.d)}</span>
+      <span class="dm-bar" style="width:${(r.n/max*100).toFixed(1)}%">${seg(r.down,r.n,"var(--down)","하락알림")}${seg(r.up,r.n,"var(--up)","상승알림")}${seg(r.none,r.n,"var(--baseline)","알림 없음")}${seg(r.miss,r.n,MISS,"시세 없음")}</span>
+      <span class="dm-n">${r.n}</span></button>`).join("");
+  $$("#dmRows .dm-row").forEach(b=>b.onclick=()=>{
+    state.domain=state.domain===b.dataset.d?"ALL":b.dataset.d; renderChips(); renderGrid(); renderDomainMap();
+    const g=$("#grid"); if(g&&g.scrollIntoView) g.scrollIntoView({behavior:"smooth",block:"start"});
+  });
+  const T=[["둘 다 설정",e=>e.down!=null&&e.up!=null,"var(--series-1)"],["하단만",e=>e.down!=null&&e.up==null,"var(--down)"],
+           ["상단만",e=>e.down==null&&e.up!=null,"var(--up)"],["미설정",e=>e.down==null&&e.up==null,"var(--neutral)"]];
+  const tot=ENTRIES.length||1;
+  const tc=T.map(([k,f,c])=>({k,c,n:ENTRIES.filter(f).length}));
+  $("#dmTargets").innerHTML=tc.map(t=>t.n?`<span style="width:${(t.n/tot*100).toFixed(2)}%;background:${t.c}" title="${t.k} ${t.n}">${t.n/tot>0.08?t.n:""}</span>`:"").join("");
+  $("#dmTargets").setAttribute("role","img");
+  $("#dmTargets").setAttribute("aria-label","목표가 설정 상태: "+tc.map(t=>`${t.k} ${t.n}`).join(", "));
+  let lg=$("#dmTLegend"); if(!lg){ lg=document.createElement("div"); lg.id="dmTLegend"; lg.className="dm-tlegend"; $("#dmTargets").after(lg); }
+  lg.innerHTML=tc.map(t=>`<span><i class="dm-k" style="background:${t.c}"></i>${t.k} ${t.n}</span>`).join("");
+  const miss=ENTRIES.filter(e=>!e.hasData).length;
+  $("#dmSource").innerHTML=`근거: <code>data/history.json</code>(${esc(String(DATA.generated_at||"").slice(0,16).replace("T"," "))} 스냅샷)과 현재 종목 목록에서 산출 · 도메인 ${doms.length}개 · 종목 ${ENTRIES.length}개 · 시세 없음 ${miss}개. 막대 길이는 종목 수이며 가격·수익률·투자 판단을 뜻하지 않습니다.`;
+}
+function refreshAll(){ rebuildEntries(); renderTiles(); renderDomainMap(); renderChips(); renderGrid(); renderEditor(); renderOverlayBanner(); }
 
 const TAB_HASH={dash:"#dashboard", edit:"#manage"};
 const HASH_TAB={"#dashboard":"dash","#dash":"dash","#manage":"edit","#edit":"edit","#editor":"edit"};   // #editor = 종목 관리 탭의 stock.txt 직접 편집
