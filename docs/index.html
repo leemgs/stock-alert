@@ -83,7 +83,32 @@
   .reading-guide strong{display:block;font-size:15px;margin-bottom:3px}
   .reading-guide p{font-size:13px;line-height:1.6;color:var(--muted);margin:5px 0}
   .reading-guide a{text-underline-offset:3px}
-  @media(max-width:560px){.reading-guide ol{grid-template-columns:1fr}.reading-guide li{padding:10px 12px}}
+  /* Evidence at a glance: the three-card visual is a conceptual rule, not a price scale. */
+  .rule-brief{margin:0 0 10px;padding:14px 16px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface-1);box-shadow:var(--shadow)}
+  .rule-brief-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .rule-brief h2{font-size:16px;letter-spacing:-.02em;margin:0}
+  .rule-kicker{color:var(--series-1);font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase}
+  .rule-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .rule-state{border:1px solid var(--border);border-top:4px solid var(--baseline);border-radius:10px;padding:10px;background:var(--surface-2);min-width:0}
+  .rule-state.down-rule{border-top-color:var(--down)}
+  .rule-state.up-rule{border-top-color:var(--up)}
+  .rule-state b{font-size:14px;display:block}
+  .rule-state span{font-size:12px;color:var(--text-secondary);display:block;line-height:1.6}
+  .rule-state .rule-label{font-size:11px;font-weight:700;margin:2px 0}
+  .rule-state.down-rule .rule-label{color:var(--down)}
+  .rule-state.up-rule .rule-label{color:var(--up)}
+  .rule-caption{font-size:12px;line-height:1.65;color:var(--muted);margin:8px 0 0}
+  .rule-caption strong{color:var(--text-secondary)}
+  .evidence-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0 8px}
+  .evidence-grid div{border:1px solid var(--border);background:var(--surface-2);border-radius:10px;padding:10px;min-width:0}
+  .evidence-grid dt{font-weight:750;font-size:13px;margin-bottom:4px}
+  .evidence-grid dd{margin:0;color:var(--text-secondary);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+  @media(max-width:560px){
+    .reading-guide ol,.evidence-grid{grid-template-columns:1fr}.reading-guide li{padding:10px 12px}
+    .rule-brief{padding:12px}.rule-grid{gap:5px}.rule-state{padding:7px 6px}.rule-state b{font-size:12px}.rule-state span{font-size:11px}
+  }
+
+  @media(max-width:360px){.rule-grid{grid-template-columns:1fr}.rule-state{padding:9px 10px}.rule-state b{font-size:14px}.rule-state span{font-size:12px}}
 
   /* ---- stat tiles ---- */
   .tiles{display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:18px}
@@ -299,6 +324,19 @@
   <section id="tab-dash">
     <div class="tiles" id="tiles"></div>
 
+    <section class="rule-brief" aria-labelledby="rule-brief-title">
+      <header class="rule-brief-head">
+        <h2 id="rule-brief-title">알림 구간 한눈에 보기</h2>
+        <span class="rule-kicker">판정 개념도 · 실제 시세 아님</span>
+      </header>
+      <div class="rule-grid">
+        <div class="rule-state down-rule"><b>↓ 하락알림</b><span class="rule-label">현재값 ≤ 하단 기준</span><span>하단 목표가 도달</span></div>
+        <div class="rule-state"><b>— 알림 없음</b><span class="rule-label">두 기준 사이</span><span>조건 미도달</span></div>
+        <div class="rule-state up-rule"><b>↑ 상승알림</b><span class="rule-label">현재값 ≥ 상단 기준</span><span>상단 목표가 도달</span></div>
+      </div>
+      <p class="rule-caption">두 목표가가 모두 설정되고 하단 &lt; 상단인 경우의 관계를 나타냅니다. 칸 너비는 가격 간격이나 확률을 뜻하지 않습니다. <strong>시세 누락은 알림 없음과 다릅니다.</strong> 알림은 주문이나 체결을 뜻하지 않습니다.</p>
+    </section>
+
     <details class="reading-guide">
       <summary>대시보드를 읽는 방법 · 데이터 기준 확인</summary>
       <ol aria-label="데이터에서 관찰까지">
@@ -306,7 +344,13 @@
         <li><strong>종목·기간 선택</strong>도메인, 검색, 기간 필터로 관심 종목의 기존 가격 기록을 비교합니다. 변화율과 차트는 표시된 집계 기준을 따릅니다.</li>
         <li><strong>알림 조건 확인</strong>현재값이 하단 기준 이하이면 하락알림, 상단 기준 이상이면 상승알림입니다. 시세가 없으면 해당 조건을 판정하지 않습니다.</li>
       </ol>
-      <p>자료 기준: 이 대시보드의 <code>data/history.json</code> 갱신 스냅샷과 설정된 목표가. 저장소 내 처리 로직은 <a href="https://github.com/leemgs/stock-alert" target="_blank" rel="noopener">프로젝트 문서</a>에서 확인할 수 있습니다. 실시간 체결값이나 투자 판단·주문 지시가 아닙니다.</p>
+      <dl class="evidence-grid" aria-label="화면 지표의 기준과 한계">
+        <div><dt>갱신 시각 · 수집 범위</dt><dd><code>data/history.json</code> 수집 스냅샷. 데이터 종목 수와 수집 실패 수를 함께 확인합니다.</dd></div>
+        <div><dt>상승 · 하락 수</dt><dd>전체 등록 종목 중 데이터가 있는 종목의 전주 종가 대비 변동 부호 집계입니다. 상승·하락 합은 보합·누락을 포함하지 않습니다.</dd></div>
+        <div><dt>목표가 비교 막대</dt><dd>현재값이 하단과 상단 사이 어디인지 표시하며 범위 밖에서는 마커가 양 끝에 고정됩니다. 시간 추이 차트와 구별하세요.</dd></div>
+        <div><dt>기간별 차트 · 52주 범위</dt><dd>과거 가격 기록과 52주 최저·최고를 표시합니다. 현재값 위치 및 고점 대비 변화는 예측치가 아닙니다.</dd></div>
+      </dl>
+      <p>근거: 저장소의 <a href="https://github.com/leemgs/stock-alert" target="_blank" rel="noopener">프로젝트 문서</a> 및 이 화면의 데이터 집계 로직. 실시간 체결값이나 투자 판단·주문 지시가 아닙니다.</p>
     </details>
 
 
